@@ -1,238 +1,139 @@
-import oci
+import datetime
 import os
 import time
-import datetime
-
-# ╔══════════════════════════════════════════════════════╗
-# ║  Target : VM.Standard.E2.1.Micro (x86)               ║
-# ║  Spec   : 1/8 OCPU / 1 GB RAM / 50 GB disk (default) ║
-# ║  Arch   : x86 (easier to claim than ARM)             ║
-# ║  Tier   : Oracle Always Free (max 2 per account)     ║
-# ║  OS     : Canonical Ubuntu 24.04 (UBUNTU_VERSION)    ║
-# ╚══════════════════════════════════════════════════════╝
+import oci
 
 # ─── Configuration ───────────────────────────────────────
-INSTANCE_NAME = "micro-server"  # Change for each new instance (e.g. "micro-server-2" for a second one)
-UBUNTU_VERSION = "24.04"  # OS for the new instance: "24.04" (default), "26.04" or "22.04"
-BOOT_VOLUME_SIZE_IN_GBS = 50
-RETRY_INTERVAL = 90  # seconds
+INSTANCE_NAME = "arm-server"   # 你现有 ARM 实例的名称（原脚本默认就是 "arm-server"）
+TARGET_OCPUS = 4               # 目标核数（也可先改成 3 阶梯升配）
+TARGET_MEMORY_IN_GBS = 24      # 目标内存 GB（也可先改成 18 阶梯升配）
+RETRY_INTERVAL = 90            # 重试间隔（秒）
 # ────────────────────────────────────────────────────────
 
-# ─── OCI Authentication ──────────────────────────────────
-# [Local] Create a config file at ~/.oci/config (format: see README.md)
-#   key_file            -> your OCI API private key (.pem)
-#   ssh_public_key_file -> your SSH public key (.pub), installed on the new instance
-#
-# [GitHub Actions] No config file needed
-#   The workflow auto-creates it from GitHub Secrets — see README.md
-# ────────────────────────────────────────────────────────
-config = oci.config.from_file()
 
-# Resources are created in the tenancy (root compartment) from the OCI config
-COMPARTMENT_ID = config["tenancy"]
+def load_oci_config():
+    """
+    优先直接读取 GitHub Actions / 系统环境变量；
+    如果未直接注入到当前进程，则回退读取 ~/.oci/config（原仓库 workflow 默认方式）。
+    """
+    env_keys = ("OCI_USER", "OCI_FINGERPRINT", "OCI_TENANCY", "OCI_REGION", "OCI_PRIVATE_KEY")
+    if all(os.environ.get(k) for k in env_keys):
+        private_key = os.environ["OCI_PRIVATE_KEY"]
+        # 兼容单行转义换行符的写法
+        if "\\n" in private_key and "\n" not in private_key:
+            private_key = private_key.replace("\\n", "\n")
+        cfg = {
+            "user": os.environ["OCI_USER"].strip(),
+            "fingerprint": os.environ["OCI_FINGERPRINT"].strip(),
+            "tenancy": os.environ["OCI_TENANCY"].strip(),
+            "region": os.environ["OCI_REGION"].strip(),
+            "key_content": private_key,
+        }
+        oci.config.validate_config(cfg)
+        print("Loaded OCI config from environment variables.")
+        return cfg
 
-
-def load_ssh_public_key():
-    """Read the SSH public key from the file set by ssh_public_key_file in the OCI config."""
-    path = config.get("ssh_public_key_file")
-    if not path:
-        raise SystemExit(
-            "No SSH public key: add ssh_public_key_file=<path to your .pub file> to your OCI config "
-            "(GitHub Actions: add the OCI_SSH_PUBLIC_KEY GitHub Secret)."
-        )
-    path = os.path.expanduser(path)
-    try:
-        with open(path, encoding="utf-8-sig") as f:  # utf-8-sig also strips a BOM added by Notepad
-            key = f.read().strip()
-    except OSError as e:
-        raise SystemExit(f"Cannot read SSH public key file {path}: {e}")
-    if not key:
-        raise SystemExit(
-            f"SSH public key file is empty: {path} "
-            "(GitHub Actions: check the OCI_SSH_PUBLIC_KEY GitHub Secret)."
-        )
-    if "PRIVATE KEY" in key:
-        raise SystemExit(
-            f"{path} is a private key. Point ssh_public_key_file to your .pub file "
-            "(GitHub Actions: put the .pub contents in the OCI_SSH_PUBLIC_KEY GitHub Secret)."
-        )
-    return key
+    cfg = oci.config.from_file()
+    print("Loaded OCI config from ~/.oci/config.")
+    return cfg
 
 
-SSH_PUBLIC_KEY = load_ssh_public_key()
-
-
-def get_availability_domain():
-    identity = oci.identity.IdentityClient(config)
-    ads = identity.list_availability_domains(COMPARTMENT_ID).data
-    return ads[0].name
-
-
-def get_ubuntu_x86_image():
-    compute = oci.core.ComputeClient(config)
-    images = compute.list_images(
-        COMPARTMENT_ID,
-        operating_system="Canonical Ubuntu",
-        operating_system_version=UBUNTU_VERSION,
-        shape="VM.Standard.E2.1.Micro",
-        sort_by="TIMECREATED",
-        sort_order="DESC",
-    ).data
-    if not images:
-        raise Exception(f"Ubuntu {UBUNTU_VERSION} x86 image not found")
-    return images[0].id
-
-
-def create_vcn_and_subnet():
-    network = oci.core.VirtualNetworkClient(config)
-    # Read-only lookups retry temporary errors (timeouts, 429, 5xx) with the SDK's
-    # default strategy, so a brief OCI hiccup at startup doesn't stop the script.
-    # Wrong OCIDs or keys (401/404) are not retried and still fail immediately.
+def find_target_instance(compute, compartment_id):
+    """自动查找现有的 VM.Standard.A1.Flex 实例，避免在公开仓库里写死 OCID。"""
     retry = oci.retry.DEFAULT_RETRY_STRATEGY
 
-    # Check if VCN already exists
-    vcns = network.list_vcns(
-        COMPARTMENT_ID, display_name="retry-vcn-micro", retry_strategy=retry
-    ).data
-    if vcns:
-        vcn = vcns[0]
-        print(f"Using existing VCN: {vcn.id}")
-    else:
-        vcn = network.create_vcn(
-            oci.core.models.CreateVcnDetails(
-                compartment_id=COMPARTMENT_ID,
-                display_name="retry-vcn-micro",
-                cidr_block="10.1.0.0/16",
-            )
-        ).data
-        print(f"Created VCN: {vcn.id}")
+    # 如果单独设置了 OCI_INSTANCE_ID 环境变量，优先精确查找
+    env_instance_id = os.environ.get("OCI_INSTANCE_ID", "").strip()
+    if env_instance_id:
+        return compute.get_instance(env_instance_id, retry_strategy=retry).data
 
-        # Create Internet Gateway
-        ig = network.create_internet_gateway(
-            oci.core.models.CreateInternetGatewayDetails(
-                compartment_id=COMPARTMENT_ID,
-                vcn_id=vcn.id,
-                display_name="retry-ig-micro",
-                is_enabled=True,
-            )
-        ).data
+    instances = compute.list_instances(compartment_id, retry_strategy=retry).data
+    arm_instances = [
+        inst for inst in instances
+        if inst.shape == "VM.Standard.A1.Flex"
+        and inst.lifecycle_state not in ("TERMINATED", "TERMINATING")
+    ]
 
-        # Update route table to allow outbound traffic
-        network.update_route_table(
-            vcn.default_route_table_id,
-            oci.core.models.UpdateRouteTableDetails(
-                route_rules=[
-                    oci.core.models.RouteRule(
-                        destination="0.0.0.0/0",
-                        network_entity_id=ig.id,
-                    )
-                ]
-            ),
-        )
+    if not arm_instances:
+        raise SystemExit("未找到运行中或已停止的 VM.Standard.A1.Flex 实例，请检查区域或实例状态。")
 
-        # Open inbound ports: SSH / HTTP / HTTPS (add more ports to this list if needed)
-        security_lists = network.list_security_lists(
-            COMPARTMENT_ID, vcn_id=vcn.id, retry_strategy=retry
-        ).data
-        if security_lists:
-            existing_egress = security_lists[0].egress_security_rules
-            new_ingress = []
-            for port in [22, 80, 443]:
-                new_ingress.append(
-                    oci.core.models.IngressSecurityRule(
-                        protocol="6",
-                        source="0.0.0.0/0",
-                        tcp_options=oci.core.models.TcpOptions(
-                            destination_port_range=oci.core.models.PortRange(
-                                min=port, max=port
-                            )
-                        ),
-                    )
-                )
-            network.update_security_list(
-                security_lists[0].id,
-                oci.core.models.UpdateSecurityListDetails(
-                    ingress_security_rules=new_ingress,
-                    egress_security_rules=existing_egress,
-                ),
-            )
+    # 优先匹配 INSTANCE_NAME
+    for inst in arm_instances:
+        if inst.display_name == INSTANCE_NAME:
+            return inst
 
-    # Check if subnet already exists
-    subnets = network.list_subnets(
-        COMPARTMENT_ID, vcn_id=vcn.id, display_name="retry-subnet-micro", retry_strategy=retry
-    ).data
-    if subnets:
-        subnet = subnets[0]
-        print(f"Using existing subnet: {subnet.id}")
-    else:
-        subnet = network.create_subnet(
-            oci.core.models.CreateSubnetDetails(
-                compartment_id=COMPARTMENT_ID,
-                vcn_id=vcn.id,
-                display_name="retry-subnet-micro",
-                cidr_block="10.1.0.0/24",
-                prohibit_public_ip_on_vnic=False,
-            )
-        ).data
-        print(f"Created subnet: {subnet.id}")
+    # 如果只有一台 ARM 实例，直接选中
+    if len(arm_instances) == 1:
+        return arm_instances[0]
 
-    return subnet.id
-
-
-def try_create_instance(subnet_id, ad_name, image_id):
-    compute = oci.core.ComputeClient(config)
-    instance = compute.launch_instance(
-        oci.core.models.LaunchInstanceDetails(
-            compartment_id=COMPARTMENT_ID,
-            display_name=INSTANCE_NAME,
-            availability_domain=ad_name,
-            shape="VM.Standard.E2.1.Micro",
-            source_details=oci.core.models.InstanceSourceViaImageDetails(
-                image_id=image_id,
-                boot_volume_size_in_gbs=BOOT_VOLUME_SIZE_IN_GBS,
-            ),
-            create_vnic_details=oci.core.models.CreateVnicDetails(
-                subnet_id=subnet_id,
-                assign_public_ip=True,
-            ),
-            metadata={"ssh_authorized_keys": SSH_PUBLIC_KEY},
-        )
-    ).data
-    return instance
+    names = ", ".join(f"{i.display_name} ({i.lifecycle_state})" for i in arm_instances)
+    raise SystemExit(
+        f"找到多台 ARM 实例但均不叫 '{INSTANCE_NAME}'：{names}。"
+        "请修改脚本顶部的 INSTANCE_NAME，或设置 OCI_INSTANCE_ID 环境变量。"
+    )
 
 
 def main():
-    print("Initializing network configuration...")
-    subnet_id = create_vcn_and_subnet()
+    config = load_oci_config()
+    compartment_id = config["tenancy"]
+    compute = oci.core.ComputeClient(config)
 
-    print("Fetching availability domain...")
-    ad_name = get_availability_domain()
-    print(f"AD: {ad_name}")
+    print("Looking up existing ARM instance...")
+    instance = find_target_instance(compute, compartment_id)
 
-    print(f"Fetching Ubuntu {UBUNTU_VERSION} x86 image...")
-    image_id = get_ubuntu_x86_image()
-    print(f"Image ID: {image_id}")
+    cur_ocpus = instance.shape_config.ocpus
+    cur_mem = instance.shape_config.memory_in_gbs
+    print(f"Found instance: {instance.display_name}")
+    print(f"  State  : {instance.lifecycle_state}")
+    print(f"  Current: {cur_ocpus:g} OCPU / {cur_mem:g} GB RAM")
+    print(f"  Target : {TARGET_OCPUS} OCPU / {TARGET_MEMORY_IN_GBS} GB RAM")
+
+    if cur_ocpus >= TARGET_OCPUS and cur_mem >= TARGET_MEMORY_IN_GBS:
+        print("✅ 实例当前配置已达到目标规格，无需升配！")
+        return
+
+    update_details = oci.core.models.UpdateInstanceDetails(
+        shape_config=oci.core.models.UpdateInstanceShapeConfigDetails(
+            ocpus=TARGET_OCPUS,
+            memory_in_gbs=TARGET_MEMORY_IN_GBS,
+        )
+    )
 
     attempt = 0
     while True:
         attempt += 1
         now = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        print(f"\n[{now}] Attempt #{attempt} to create instance...")
+        print(
+            f"\n[{now}] Attempt #{attempt} to upgrade "
+            f"{instance.display_name} -> {TARGET_OCPUS} OCPU / {TARGET_MEMORY_IN_GBS} GB..."
+        )
 
         try:
-            instance = try_create_instance(subnet_id, ad_name, image_id)
-            print(f"\n✅ Success! Instance created")
-            print(f"   ID: {instance.id}")
-            print(f"   State: {instance.lifecycle_state}")
-            print(f"   Check Oracle Cloud Console for the public IP")
+            updated = compute.update_instance(
+                instance_id=instance.id,
+                update_instance_details=update_details,
+            ).data
+            print("\n✅ Success! 升配请求已受理，实例将自动重启并生效。")
+            print(f"   Name : {updated.display_name}")
+            print(f"   State: {updated.lifecycle_state}")
             break
         except oci.exceptions.ServiceError as e:
-            if "Out of host capacity" in str(e) or "capacity" in str(e).lower():
-                print(f"❌ Out of capacity, retrying...")
+            code = getattr(e, "code", "") or ""
+            msg = str(e.message)
+
+            if "capacity" in msg.lower() or "capacity" in code.lower():
+                print("❌ Out of host capacity，继续重试...")
+            elif e.status in (429, 409, 500, 502, 503, 504):
+                print(f"⚠️ 暂时性错误 ({e.status} {code}): {msg}，继续重试...")
+            elif code == "LimitExceeded":
+                raise SystemExit(
+                    f"🛑 配额不足 (LimitExceeded): {msg}\n"
+                    "说明当前账号额度不支持升配到目标规格（2026-06-15 起纯免费账号上限为 2 OCPU / 12 GB），已停止接力。"
+                )
             else:
-                print(f"❌ API error: {e.message}, retrying...")
+                raise SystemExit(f"🛑 致命 API 错误 ({e.status} {code}): {msg}")
         except Exception as e:
-            print(f"⚠️ Network timeout or other error, retrying... ({type(e).__name__})")
+            print(f"⚠️ 网络超时或临时异常，继续重试... ({type(e).__name__}: {e})")
 
         time.sleep(RETRY_INTERVAL)
 
