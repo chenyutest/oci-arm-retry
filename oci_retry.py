@@ -14,8 +14,8 @@ import datetime
 # ─── Configuration ───────────────────────────────────────
 INSTANCE_NAME = "arm-server1"
 UBUNTU_VERSION = "24.04"  # OS for the new instance: "24.04" (default), "26.04" or "22.04"
-ARM_OCPUS = 4
-ARM_MEMORY_IN_GBS = 24
+ARM_OCPUS = 2
+ARM_MEMORY_IN_GBS = 12
 BOOT_VOLUME_SIZE_IN_GBS = 50
 RETRY_INTERVAL = 90  # seconds
 # ────────────────────────────────────────────────────────
