@@ -5,8 +5,8 @@ import oci
 
 # ─── Configuration ───────────────────────────────────────
 INSTANCE_NAME = "arm-server"   # 你现有 ARM 实例的名称
-TARGET_OCPUS = 3               # 目标核数（也可改成 4）
-TARGET_MEMORY_IN_GBS = 18      # 目标内存 GB（也可改成 24）
+TARGET_OCPUS = 4               # 目标核数（也可改成 4）
+TARGET_MEMORY_IN_GBS = 24      # 目标内存 GB（也可改成 24）
 RETRY_INTERVAL = 90            # 每轮重试间隔（秒）
 FD_SWITCH_DELAY = 5            # 同一轮内切换容错域的间隔（秒）
 ALL_FAULT_DOMAINS = ["FAULT-DOMAIN-1", "FAULT-DOMAIN-2", "FAULT-DOMAIN-3"]
