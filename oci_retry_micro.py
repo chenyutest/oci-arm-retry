@@ -5,8 +5,8 @@ import oci
 
 # ─── Configuration ───────────────────────────────────────
 INSTANCE_NAME = "arm-server"   # 你现有 ARM 实例的名称（原脚本默认就是 "arm-server"）
-TARGET_OCPUS = 4               # 目标核数（也可先改成 3 阶梯升配）
-TARGET_MEMORY_IN_GBS = 24      # 目标内存 GB（也可先改成 18 阶梯升配）
+TARGET_OCPUS = 3               # 目标核数（也可先改成 3 阶梯升配）
+TARGET_MEMORY_IN_GBS = 18      # 目标内存 GB（也可先改成 18 阶梯升配）
 RETRY_INTERVAL = 90            # 重试间隔（秒）
 # ────────────────────────────────────────────────────────
 
