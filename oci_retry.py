@@ -5,8 +5,8 @@ import oci
 
 # ─── Configuration ───────────────────────────────────────
 INSTANCE_NAME = "arm-server"   # 要升级的已有实例名（避免在公开仓库写死 OCID）
-TARGET_OCPUS = 4.0             # 目标 OCPU
-TARGET_MEMORY_IN_GBS = 24.0    # 目标内存 (GB)
+TARGET_OCPUS = 3.0             # 目标 OCPU
+TARGET_MEMORY_IN_GBS = 18.0    # 目标内存 (GB)
 RETRY_INTERVAL = 60            # 重试间隔（秒）
 # ────────────────────────────────────────────────────────
 
